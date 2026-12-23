@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, session } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,7 +43,9 @@ function persistSettings() {
     settingsPath = path.join(app.getPath('userData'), SETTINGS_FILE);
   }
   fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
-  fs.writeFileSync(settingsPath, JSON.stringify(settingsCache, null, 2), 'utf8');
+  const tmpPath = `${settingsPath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(settingsCache, null, 2), 'utf8');
+  fs.renameSync(tmpPath, settingsPath);
 }
 
 function readSettings() {
@@ -122,6 +124,13 @@ async function createMainWindow() {
     }
   });
 
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
   if (isDev) {
     const devURL = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
     await mainWindow.loadURL(devURL);
@@ -161,8 +170,13 @@ ipcMain.handle('reset-settings', async () => {
 ipcMain.handle('discover', async (_evt, payload) => {
   const { sources = [], query = '' } = payload || {};
   const settings = readSettings();
+  const onProgress = (progress) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('discover-progress', progress);
+    }
+  };
   try {
-    return await discoverAllFromSources(sources, query, { strictSSL: settings.strictSSL });
+    return await discoverAllFromSources(sources, query, { strictSSL: settings.strictSSL, onProgress });
   } catch (error) {
     return [{
       origin: Array.isArray(sources) ? sources.join(', ') : String(sources || ''),
@@ -203,6 +217,14 @@ ipcMain.on('queue-control', (_evt, command) => {
 
 app.whenReady().then(async () => {
   ensureSettingsLoaded();
+  // ccMixter protects /content/* against hotlinking; send Referer so inline <audio> preview works.
+  session.defaultSession.webRequest.onBeforeSendHeaders(
+    { urls: ['https://ccmixter.org/content/*', 'http://ccmixter.org/content/*'] },
+    (details, callback) => {
+      details.requestHeaders.Referer = 'https://ccmixter.org/';
+      callback({ requestHeaders: details.requestHeaders });
+    }
+  );
   await createMainWindow();
 });
 

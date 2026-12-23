@@ -11,6 +11,12 @@ contextBridge.exposeInMainWorld('ccm', {
     }
     return ipcRenderer.invoke('discover', payload ?? {});
   },
+  onDiscoverProgress: (fn) => {
+    if (typeof fn !== 'function') return () => {};
+    const handler = (_evt, payload) => fn(payload);
+    ipcRenderer.on('discover-progress', handler);
+    return () => ipcRenderer.removeListener('discover-progress', handler);
+  },
   enqueue: (jobs, settings) => ipcRenderer.invoke('enqueue', { jobs, settings }),
   control: (cmd) => ipcRenderer.send('queue-control', cmd),
   onQueueEvent: (fn) => {

@@ -34,6 +34,7 @@ export default function App() {
   const [downloads, setDownloads] = useState({});
   const [queuePaused, setQueuePaused] = useState(false);
   const [initializing, setInitializing] = useState(true);
+  const [logCollapsed, setLogCollapsed] = useState(true);
 
   const addLog = useCallback((message) => {
     const stamp = new Date().toLocaleTimeString();
@@ -56,6 +57,7 @@ export default function App() {
           url: data.url,
           uploadId: data.uploadId,
           status: 'in-progress',
+          error: null,
           progress: data.progress ?? null
         });
         break;
@@ -66,6 +68,7 @@ export default function App() {
           url: data.url,
           uploadId: data.uploadId,
           status: 'completed',
+          error: null,
           progress: { percent: 100, received: null, total: null }
         });
         addLog(`Download finished: ${data.filename || data.url}`);
@@ -80,7 +83,7 @@ export default function App() {
           error: data.error,
           progress: null
         });
-        addLog(`Download error: ${data.error || "Unknown error"}`);
+        addLog(`Download error: ${data.error || 'Unknown error'}`);
         break;
       }
       case 'queue-idle': {
@@ -141,7 +144,7 @@ export default function App() {
 
   const bannerVisible = !validation?.valid;
 
-  const handleSaveSettings = async (nextSettings) => {
+  const handleSaveSettings = useCallback(async (nextSettings) => {
     try {
       const result = await window.ccm.saveSettings(nextSettings);
       setSettings(extractSettings(result));
@@ -150,23 +153,23 @@ export default function App() {
     } catch (error) {
       addLog(`Failed to save settings: ${error?.message || String(error)}`);
     }
-  };
+  }, [addLog]);
 
-  const handleResetSettings = async () => {
+  const handleResetSettings = useCallback(async () => {
     const result = await window.ccm.resetSettings();
     setSettings(extractSettings(result));
     setValidation(result.validation ?? DEFAULT_VALIDATION);
     addLog('Settings reset to defaults.');
-  };
+  }, [addLog]);
 
-  const handleChooseDownloadRoot = async () => {
+  const handleChooseDownloadRoot = useCallback(async (draftSettings) => {
     const chosen = await window.ccm.chooseDownloadRoot();
     if (!chosen) return;
-    const next = { ...settings, downloadRoot: chosen };
-    await handleSaveSettings(next);
-  };
+    const base = draftSettings ? { ...settings, ...draftSettings } : { ...settings };
+    await handleSaveSettings({ ...base, downloadRoot: chosen });
+  }, [settings, handleSaveSettings]);
 
-  const handleEnqueue = async (jobs) => {
+  const handleEnqueue = useCallback(async (jobs) => {
     if (!jobs?.length) return;
     if (!settings) {
       addLog('Settings are still loading.');
@@ -184,13 +187,19 @@ export default function App() {
         const next = { ...prev };
         for (const job of jobs) {
           const jobId = job.id || job.url;
+          const existing = next[jobId];
+          if (existing && (existing.status === 'in-progress' || existing.status === 'queued')) {
+            continue;
+          }
           next[jobId] = {
             jobId,
+            job,
             filename: job.filename,
             url: job.url,
             uploadId: job.uploadId,
             status: 'queued',
-            progress: { percent: 0, received: 0, total: null }
+            error: null,
+            progress: { percent: 0, received: 0, total: job.size ?? null }
           };
         }
         return next;
@@ -201,66 +210,56 @@ export default function App() {
       setValidation({ valid: false, reason: message });
       setActiveTab(TABS.SETTINGS);
     }
-  };
+  }, [settings, validation, addLog]);
 
-  const handlePause = () => {
+  const handleRetry = useCallback((job) => {
+    if (!job) return;
+    handleEnqueue([job]);
+  }, [handleEnqueue]);
+
+  const handleRemove = useCallback((jobId) => {
+    setDownloads((prev) => {
+      const next = { ...prev };
+      delete next[jobId];
+      return next;
+    });
+  }, []);
+
+  const handleClearCompleted = useCallback(() => {
+    setDownloads((prev) => {
+      const next = {};
+      for (const [key, item] of Object.entries(prev)) {
+        if (item.status !== 'completed') {
+          next[key] = item;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handlePause = useCallback(() => {
     window.ccm.control('pause');
-  };
+  }, []);
 
-  const handleResume = () => {
+  const handleResume = useCallback(() => {
     window.ccm.control('resume');
-  };
+  }, []);
 
-  const renderActiveTab = () => {
-    if (!settings && initializing) {
-      return <div className="text-sm text-gray-500">Loading settings…</div>;
-    }
-    switch (activeTab) {
-      case TABS.DISCOVER:
-        return (
-          <DiscoverPage
-            addLog={addLog}
-            onEnqueue={handleEnqueue}
-            downloadRootValid={validation?.valid}
-          />
-        );
-      case TABS.DOWNLOADS:
-        return (
-          <DownloadsPage
-            downloads={downloadsList}
-            isPaused={queuePaused}
-            onPause={handlePause}
-            onResume={handleResume}
-            validation={validation}
-            settings={settings}
-          />
-        );
-      case TABS.SETTINGS:
-        return (
-          <SettingsPage
-            settings={settings}
-            validation={validation}
-            onSave={handleSaveSettings}
-            onReset={handleResetSettings}
-            onChooseDownloadRoot={handleChooseDownloadRoot}
-          />
-        );
-      default:
-        return null;
-    }
-  };
+  const handleToggleLog = useCallback(() => {
+    setLogCollapsed((prev) => !prev);
+  }, []);
 
   return (
-    <div className="flex flex-col h-screen bg-slate-50 text-slate-900">
+    <div className="flex flex-col h-screen bg-slate-100 text-slate-900">
       {bannerVisible && (
-        <div className="bg-amber-100 border-b border-amber-300 px-4 py-3 flex items-center justify-between">
+        <div className="bg-amber-100 border-b border-amber-400 px-4 py-3 flex items-center justify-between">
           <div>
-            <p className="text-sm font-semibold text-amber-900">{validation?.reason || DEFAULT_VALIDATION.reason}</p>
-            <p className="text-xs text-amber-700">Downloads cannot proceed until a valid folder is selected and writable.</p>
+            <p className="text-sm font-semibold text-amber-950">{validation?.reason || DEFAULT_VALIDATION.reason}</p>
+            <p className="text-xs text-amber-900">Downloads cannot proceed until a valid folder is selected and writable.</p>
           </div>
           <button
             onClick={() => setActiveTab(TABS.SETTINGS)}
-            className="ml-4 rounded bg-amber-600 px-3 py-1 text-sm font-medium text-white hover:bg-amber-700"
+            className="ml-4 rounded bg-amber-700 px-3 py-1.5 text-sm font-medium text-white hover:bg-amber-800"
           >
             Choose folder
           </button>
@@ -268,15 +267,19 @@ export default function App() {
       )}
 
       <div className="flex flex-1 overflow-hidden">
-        <nav className="w-64 border-r border-slate-200 bg-white">
+        <nav className="w-64 border-r border-slate-300 bg-white">
           <div className="px-4 py-6">
-            <h1 className="text-lg font-semibold text-slate-800">ccMixter Downloader</h1>
-            <ul className="mt-6 space-y-1 text-sm">
+            <h1 className="text-lg font-bold tracking-tight text-slate-900">ccMixter Downloader</h1>
+            <ul className="mt-6 space-y-1.5 text-sm">
               {Object.values(TABS).map((tab) => (
                 <li key={tab}>
                   <button
                     onClick={() => setActiveTab(tab)}
-                    className={`w-full rounded px-3 py-2 text-left transition ${activeTab === tab ? 'bg-slate-900 text-white shadow' : 'hover:bg-slate-100'}`}
+                    className={`w-full rounded-md px-3 py-2 text-left font-medium transition-colors ${
+                      activeTab === tab
+                        ? 'bg-indigo-600 text-white shadow-sm'
+                        : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
                   >
                     {tab}
                   </button>
@@ -285,66 +288,48 @@ export default function App() {
             </ul>
           </div>
         </nav>
-        <main className="flex-1 overflow-y-auto p-6">
-          {renderActiveTab()}
+        <main className="relative flex-1 overflow-hidden">
+          {!settings && initializing ? (
+            <div className="p-6 text-sm text-gray-500">Loading settings...</div>
+          ) : (
+            <>
+              <div className={`h-full overflow-y-auto p-6 ${activeTab === TABS.DISCOVER ? '' : 'hidden'}`}>
+                <DiscoverPage
+                  addLog={addLog}
+                  onEnqueue={handleEnqueue}
+                  downloadRootValid={validation?.valid}
+                />
+              </div>
+              <div className={`h-full overflow-y-auto p-6 ${activeTab === TABS.DOWNLOADS ? '' : 'hidden'}`}>
+                <DownloadsPage
+                  downloads={downloadsList}
+                  isPaused={queuePaused}
+                  onPause={handlePause}
+                  onResume={handleResume}
+                  onRetry={handleRetry}
+                  onRemove={handleRemove}
+                  onClearCompleted={handleClearCompleted}
+                  validation={validation}
+                  settings={settings}
+                />
+              </div>
+              <div className={`h-full overflow-y-auto p-6 ${activeTab === TABS.SETTINGS ? '' : 'hidden'}`}>
+                <SettingsPage
+                  settings={settings}
+                  validation={validation}
+                  onSave={handleSaveSettings}
+                  onReset={handleResetSettings}
+                  onChooseDownloadRoot={handleChooseDownloadRoot}
+                />
+              </div>
+            </>
+          )}
         </main>
       </div>
 
-      <footer className="h-52 border-t border-slate-200 bg-white">
-        <LogView logs={logs} />
+      <footer className={`border-t border-slate-200 bg-white ${logCollapsed ? 'h-auto' : 'h-52'}`}>
+        <LogView logs={logs} collapsed={logCollapsed} onToggle={handleToggleLog} />
       </footer>
     </div>
   );
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

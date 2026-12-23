@@ -27,20 +27,36 @@ function buildStatusLabel(item) {
   }
 }
 
-export default function DownloadsPage({ downloads, isPaused, onPause, onResume, validation, settings }) {
+const DownloadsPage = React.memo(function DownloadsPage({
+  downloads,
+  isPaused,
+  onPause,
+  onResume,
+  onRetry,
+  onRemove,
+  onClearCompleted,
+  validation,
+  settings
+}) {
   const downloadRoot = settings?.downloadRoot || 'Not selected';
+  const hasCompleted = downloads.some((item) => item.status === 'completed');
+
   const pauseButtonClasses = [
-    'rounded px-4 py-2 text-sm font-medium text-white transition-colors',
-    isPaused ? 'bg-slate-400 cursor-not-allowed' : 'bg-slate-700 hover:bg-slate-800'
+    'rounded-md px-4 py-2 text-sm font-semibold transition-colors',
+    isPaused
+      ? 'bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed'
+      : 'bg-indigo-600 text-white hover:bg-indigo-700'
   ].join(' ');
   const resumeButtonClasses = [
-    'rounded px-4 py-2 text-sm font-medium text-white transition-colors',
-    !validation?.valid || !isPaused ? 'bg-emerald-300 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-700'
+    'rounded-md px-4 py-2 text-sm font-semibold transition-colors',
+    !validation?.valid || !isPaused
+      ? 'bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed'
+      : 'bg-emerald-600 text-white hover:bg-emerald-700'
   ].join(' ');
 
   return (
     <div className="space-y-6">
-      <header className="flex items-center justify-between">
+      <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-2xl font-semibold text-slate-800">Downloads</h2>
           <p className="text-sm text-slate-500">
@@ -48,7 +64,15 @@ export default function DownloadsPage({ downloads, isPaused, onPause, onResume, 
             <span className="font-mono text-slate-600">{downloadRoot}</span>
           </p>
         </div>
-        <div className="flex items-center space-x-3">
+        <div className="flex items-center space-x-2">
+          {hasCompleted && (
+            <button
+              onClick={onClearCompleted}
+              className="rounded border border-slate-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+            >
+              Clear completed
+            </button>
+          )}
           <button onClick={onPause} disabled={isPaused} className={pauseButtonClasses}>
             Pause
           </button>
@@ -72,18 +96,45 @@ export default function DownloadsPage({ downloads, isPaused, onPause, onResume, 
             const progressLabel = Number.isFinite(received)
               ? `${formatBytes(received)}${Number.isFinite(total) ? ` / ${formatBytes(total)}` : ''}`
               : '';
+            const barColor = item.status === 'error'
+              ? 'bg-rose-600'
+              : item.status === 'completed'
+                ? 'bg-emerald-600'
+                : 'bg-indigo-600';
+
             return (
-              <li key={item.jobId} className="rounded border border-slate-200 bg-white p-4 shadow-sm">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-medium text-slate-800">{item.filename || item.url}</p>
-                    <p className="text-xs text-slate-500">{statusLabel}{item.error ? ` • ${item.error}` : ''}</p>
+              <li key={item.jobId} className="rounded-md border border-slate-300 bg-white p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-slate-800">{item.filename || item.url}</p>
+                    <p className={`text-xs ${item.status === 'error' ? 'text-rose-600' : 'text-slate-500'}`}>
+                      {statusLabel}{item.error ? ` - ${item.error}` : ''}
+                    </p>
                   </div>
-                  <div className="text-xs text-slate-500">{progressLabel}</div>
+                  <div className="flex items-center gap-2">
+                    <div className="text-xs text-slate-500">{progressLabel}</div>
+                    {item.status === 'error' && item.job && (
+                      <button
+                        onClick={() => onRetry(item.job)}
+                        disabled={!validation?.valid}
+                        className="rounded bg-slate-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300"
+                      >
+                        Retry
+                      </button>
+                    )}
+                    {(item.status === 'completed' || item.status === 'error') && (
+                      <button
+                        onClick={() => onRemove(item.jobId)}
+                        className="rounded border border-slate-300 px-2 py-1 text-xs text-slate-600 hover:bg-slate-100"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="mt-3 h-2 rounded-full bg-slate-200">
                   <div
-                    className="h-full rounded-full bg-slate-700 transition-all"
+                    className={`h-full rounded-full transition-all ${barColor}`}
                     style={{ width: `${percent}%` }}
                   ></div>
                 </div>
@@ -100,5 +151,6 @@ export default function DownloadsPage({ downloads, isPaused, onPause, onResume, 
       )}
     </div>
   );
-}
+});
 
+export default DownloadsPage;

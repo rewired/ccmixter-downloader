@@ -10,7 +10,7 @@ const EMPTY_SETTINGS = {
   strictSSL: true
 };
 
-export default function SettingsPage({ settings, validation, onSave, onReset, onChooseDownloadRoot }) {
+const SettingsPage = React.memo(function SettingsPage({ settings, validation, onSave, onReset, onChooseDownloadRoot }) {
   const [draft, setDraft] = useState(EMPTY_SETTINGS);
 
   useEffect(() => {
@@ -43,43 +43,44 @@ export default function SettingsPage({ settings, validation, onSave, onReset, on
   };
 
   const handleChoose = async () => {
-    await onChooseDownloadRoot();
+    await onChooseDownloadRoot(draft);
   };
 
   return (
     <div className="space-y-6">
       <header>
-        <h2 className="text-2xl font-semibold text-slate-800">Settings</h2>
-        <p className="text-sm text-slate-500">Configure how downloads are organised and processed.</p>
+        <h2 className="text-2xl font-bold text-slate-900">Settings</h2>
+        <p className="text-sm text-slate-600">Configure how downloads are organised and processed.</p>
       </header>
 
-      <div className="space-y-5">
+      <div className="space-y-5 rounded-lg border border-slate-300 bg-white p-5">
         <div>
-          <label className="block text-sm font-medium text-slate-700">Download folder</label>
-          <div className="mt-2 flex rounded border border-slate-300 bg-white">
+          <label className="block text-sm font-semibold text-slate-800">Download folder</label>
+          <div className="mt-2 flex overflow-hidden rounded-md border border-slate-400 bg-slate-50">
             <input
               type="text"
               name="downloadRoot"
               value={draft.downloadRoot}
+              placeholder="No folder selected"
               readOnly
-              className="flex-1 bg-transparent px-3 py-2 text-sm text-slate-700 focus:outline-none"
+              className="flex-1 bg-transparent px-3 py-2 text-sm text-slate-900 placeholder:text-slate-500 focus:outline-none"
             />
             <button
               type="button"
               onClick={handleChoose}
-              className="border-l border-slate-300 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+              className="border-l border-slate-400 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100"
             >
               Choose
             </button>
           </div>
           {!validation?.valid && (
-            <p className="mt-2 text-xs text-rose-600">{validation?.reason}</p>
+            <p className="mt-2 text-xs font-medium text-rose-700">{validation?.reason}</p>
           )}
         </div>
 
         <div className="grid gap-5 md:grid-cols-2">
           <div>
-            <label htmlFor="concurrency" className="block text-sm font-medium text-slate-700">Parallel downloads</label>
+            <label htmlFor="concurrency" className="block text-sm font-semibold text-slate-800">Parallel downloads</label>
             <input
               id="concurrency"
               name="concurrency"
@@ -87,25 +88,25 @@ export default function SettingsPage({ settings, validation, onSave, onReset, on
               min={1}
               value={draft.concurrency}
               onChange={handleChange}
-              className="mt-2 w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
+              className="mt-2 w-full rounded-md border border-slate-400 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-200"
             />
-            <p className="mt-1 text-xs text-slate-500">Number of files downloaded at the same time.</p>
+            <p className="mt-1 text-xs text-slate-600">Number of files downloaded at the same time.</p>
           </div>
 
           <div>
-            <label htmlFor="structureTemplate" className="block text-sm font-medium text-slate-700">Folder template</label>
+            <label htmlFor="structureTemplate" className="block text-sm font-semibold text-slate-800">Folder template</label>
             <input
               id="structureTemplate"
               name="structureTemplate"
               value={draft.structureTemplate}
               onChange={handleChange}
-              className="mt-2 w-full rounded border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus:border-slate-500 focus:outline-none"
+              className="mt-2 w-full rounded-md border border-slate-400 bg-slate-50 px-3 py-2 text-sm text-slate-900 focus:border-indigo-600 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-200"
             />
-            <p className="mt-1 text-xs text-slate-500">Tokens: {'{artist}'}, {'{title}'}, {'{kind}'}</p>
+            <p className="mt-1 text-xs text-slate-600">Tokens: {'{artist}'}, {'{title}'}, {'{kind}'}</p>
           </div>
         </div>
 
-        <div className="space-y-3">
+        <div className="space-y-3 border-t border-slate-200 pt-4">
           <Toggle
             name="unzipEnabled"
             checked={draft.unzipEnabled}
@@ -131,19 +132,21 @@ export default function SettingsPage({ settings, validation, onSave, onReset, on
         <button
           type="button"
           onClick={handleSave}
-          className="rounded bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+          className="rounded-md bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
         >
           Save settings
         </button>
         <button
           type="button"
           onClick={handleReset}
-          className="rounded border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-100"
+          className="rounded-md border border-slate-400 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-100"
         >
           Reset to defaults
         </button>
       </div>
     </div>
   );
-}
+});
+
+export default SettingsPage;
 

@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
 import got from 'got';
 
-const USER_AGENT = 'ccMixter Downloader/0.1 (+https://ccmixter.org)';
-const DOWNLOAD_EXTENSION_RX = /\.(zip|wav|flac|mp3|ogg)$/i;
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:115.0) Gecko/20100101 Firefox/115.0';
+const DOWNLOAD_EXTENSION_RX = /\.(zip|wav|flac|mp3|ogg)(?:[?#]|$)/i;
 const HTML_TEMPLATE_VARIANTS = ['links_by_dl', 'links_dl', 'links', 'links_content'];
-const ARTIST_PAGE_SIZE = 20;
-const MAX_ARTIST_PAGES = 10;
-const MAX_ARTIST_UPLOADS = 50;
+const ARTIST_PAGE_SIZE = 12;
+const MAX_ARTIST_PAGES = 30;
+const MAX_ARTIST_UPLOADS = 300;
+const DISCOVER_CONCURRENCY = 6;
 
 function createHttpClient(strictSSL = true) {
   return got.extend({
@@ -19,15 +20,33 @@ function createHttpClient(strictSSL = true) {
   });
 }
 
+function normalizeSourceUrl(raw) {
+  let value = String(raw || '').trim();
+  if (!value) return '';
+  if (!/^https?:\/\//i.test(value)) {
+    value = `https://${value.replace(/^\/+/, '')}`;
+  }
+  try {
+    const parsed = new URL(value);
+    parsed.hash = '';
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    return parsed.toString();
+  } catch {
+    return value;
+  }
+}
+
 function normalizeSources(input) {
   if (!input) return [];
   const list = Array.isArray(input) ? input : String(input).split(/[\r\n\s]+/);
   const seen = new Set();
   const normalized = [];
   for (const raw of list) {
-    const value = String(raw || '').trim();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
+    const value = normalizeSourceUrl(raw);
+    if (!value) continue;
+    const key = value.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
     normalized.push(value);
   }
   return normalized;
@@ -83,10 +102,14 @@ function createJobDescriptor(uploadId, url, overrides = {}) {
   };
 }
 
+function canonicalUrlKey(url) {
+  return String(url || '').replace(/^https?:\/\//i, '').toLowerCase();
+}
+
 function dedupeByUrl(jobs) {
   const seen = new Set();
   return jobs.filter((job) => {
-    const key = job.url.toLowerCase();
+    const key = canonicalUrlKey(job.url);
     if (seen.has(key)) return false;
     seen.add(key);
     return true;
@@ -98,6 +121,13 @@ function defaultPageUrl(user, uploadId) {
   return `https://ccmixter.org/files/${user}/${uploadId}`;
 }
 
+function parseUploadDate(raw) {
+  if (!raw) return null;
+  const cleaned = String(raw).replace(/\s*@\s*/g, ' ').trim();
+  const ts = Date.parse(cleaned);
+  return Number.isFinite(ts) ? ts : null;
+}
+
 function buildTrackInfo(uploadId, info, fallbackUser) {
   if (!info && !fallbackUser) {
     return {
@@ -107,11 +137,14 @@ function buildTrackInfo(uploadId, info, fallbackUser) {
       artistSlug: '',
       licenseName: '',
       licenseUrl: '',
+      uploadDate: '',
+      uploadTimestamp: null,
       pageUrl: defaultPageUrl('', uploadId)
     };
   }
 
   const artistSlug = info?.user_name || fallbackUser || '';
+  const uploadDate = info?.upload_date || '';
   return {
     uploadId,
     title: info?.file_name || info?.upload_name || `Upload ${uploadId}`,
@@ -119,6 +152,8 @@ function buildTrackInfo(uploadId, info, fallbackUser) {
     artistSlug,
     licenseName: info?.license_name || '',
     licenseUrl: info?.license_url || '',
+    uploadDate,
+    uploadTimestamp: parseUploadDate(uploadDate),
     pageUrl: info?.file_page_url || defaultPageUrl(artistSlug, uploadId)
   };
 }
@@ -176,18 +211,40 @@ async function discoverViaApi(uploadId, fallbackUser, http) {
 
   let jobs = [];
   if (filesResult.status === 'fulfilled') {
-    const files = Array.isArray(filesResult.value) ? filesResult.value : [];
-    jobs = files
+    const entries = Array.isArray(filesResult.value) ? filesResult.value : [];
+    const flattenedFiles = [];
+    for (const entry of entries) {
+      if (entry && Array.isArray(entry.files)) {
+        if ((!trackInfo.title || trackInfo.title === `Upload ${uploadId}`) && entry.upload_name) {
+          trackInfo = {
+            ...trackInfo,
+            title: entry.upload_name,
+            artist: trackInfo.artist || entry.user_name || fallbackUser || '',
+            artistSlug: trackInfo.artistSlug || entry.user_name || fallbackUser || '',
+            pageUrl: trackInfo.pageUrl || defaultPageUrl(entry.user_name || fallbackUser, uploadId)
+          };
+        }
+        for (const f of entry.files) {
+          flattenedFiles.push(f);
+        }
+      } else if (entry && (entry.download_url || entry.file_url)) {
+        flattenedFiles.push(entry);
+      }
+    }
+    jobs = flattenedFiles
       .map((file) => {
         const url = file.download_url || file.file_url || '';
         if (!url) return null;
+        const filename = file.filename || file.file_name || filenameFromUrl(url);
+        const cleanUrl = url.split('?')[0].toLowerCase();
+        const isZip = filename.toLowerCase().endsWith('.zip') || cleanUrl.endsWith('.zip');
         return createJobDescriptor(uploadId, url, {
-          filename: file.filename || file.file_name || filenameFromUrl(url),
-          size: Number.parseInt(file.filesize || file.file_rawsize, 10) || null,
-          isZip: typeof file.filename === 'string' && file.filename.toLowerCase().endsWith('.zip'),
+          filename,
+          size: Number.parseInt(file.file_rawsize || file.filesize, 10) || null,
+          isZip,
           stage: 'api',
           meta: {
-            title: file.file_name || file.filename || '',
+            title: trackInfo.title,
             artist: trackInfo.artist,
             licenseName: trackInfo.licenseName,
             licenseUrl: trackInfo.licenseUrl,
@@ -220,12 +277,12 @@ async function discoverViaLegacyM3u(uploadId, http) {
   const url = `https://ccmixter.org/api/query?f=m3u&ids=${uploadId}`;
   const { data, error } = await safeText(url, http);
   if (error) {
-    return { jobs: [], errors: [`Legacy M3U failed: ${error.message || error}`] };
+    return { jobs: [], trackInfo: null, errors: [`Legacy M3U failed: ${error.message || error}`] };
   }
   const jobs = parseM3u(data)
     .map((m3uUrl) => createJobDescriptor(uploadId, m3uUrl, { stage: 'legacy-m3u' }))
     .filter(Boolean);
-  return { jobs, errors: [] };
+  return { jobs: dedupeByUrl(jobs), trackInfo: null, errors: [] };
 }
 
 function normalizeUrl(url) {
@@ -261,14 +318,14 @@ function extractDownloadUrls(html) {
 
   const absoluteRx = /https?:\/\/[\w\-./%?=&+#]+?\.(?:zip|wav|flac|mp3|ogg)(?:\?[\w\-./%?=&+#]*)?/gi;
   while ((match = absoluteRx.exec(html)) !== null) {
-    urls.add(match[0]);
+    const candidate = normalizeUrl(match[0]);
+    if (DOWNLOAD_EXTENSION_RX.test(candidate)) urls.add(candidate);
   }
 
   return Array.from(urls);
 }
 
 async function discoverViaHtmlTemplates(uploadId, http) {
-  const collected = new Set();
   const errors = [];
   for (const variant of HTML_TEMPLATE_VARIANTS) {
     const endpoint = `https://ccmixter.org/api/query?f=html&t=${variant}&ids=${uploadId}`;
@@ -277,12 +334,15 @@ async function discoverViaHtmlTemplates(uploadId, http) {
       errors.push(`HTML template ${variant} failed: ${error.message || error}`);
       continue;
     }
-    extractDownloadUrls(data).forEach((url) => collected.add(url));
+    const urls = extractDownloadUrls(data);
+    if (urls.length > 0) {
+      const jobs = urls
+        .map((url) => createJobDescriptor(uploadId, url, { stage: `html-template:${variant}` }))
+        .filter(Boolean);
+      return { jobs: dedupeByUrl(jobs), errors };
+    }
   }
-  const jobs = Array.from(collected)
-    .map((url) => createJobDescriptor(uploadId, url, { stage: 'html-template' }))
-    .filter(Boolean);
-  return { jobs, errors };
+  return { jobs: [], errors };
 }
 
 async function discoverViaTrackPage(user, uploadId, http) {
@@ -300,10 +360,11 @@ async function discoverViaTrackPage(user, uploadId, http) {
   return { jobs, errors: [] };
 }
 
-async function extractUploadTargetsFromArtistPages(artist, http) {
+async function extractUploadTargetsFromArtistPages(artist, http, onProgress, sourceMeta = {}) {
   const targets = [];
   const errors = [];
   const seenUploadIds = new Set();
+  const artistLower = String(artist || '').toLowerCase();
 
   for (let page = 0; page < MAX_ARTIST_PAGES && targets.length < MAX_ARTIST_UPLOADS; page++) {
     const offset = page * ARTIST_PAGE_SIZE;
@@ -313,11 +374,13 @@ async function extractUploadTargetsFromArtistPages(artist, http) {
       errors.push(`Artist page ${page + 1} failed: ${error.message || error}`);
       break;
     }
-    const rx = /\/files\/([^/]+)\/(\d+)/gi;
+    const rx = /\/files\/([^/\s"'<>]+)\/(\d+)/gi;
     let match;
     let foundOnPage = 0;
     while ((match = rx.exec(data)) !== null && targets.length < MAX_ARTIST_UPLOADS) {
       const [, userSlug, uploadId] = match;
+      // Ignore links to other artists (remixes, samples used, picks) on the profile page.
+      if (userSlug.toLowerCase() !== artistLower) continue;
       if (seenUploadIds.has(uploadId)) continue;
       seenUploadIds.add(uploadId);
       targets.push({
@@ -326,6 +389,16 @@ async function extractUploadTargetsFromArtistPages(artist, http) {
         user: userSlug
       });
       foundOnPage += 1;
+    }
+    if (typeof onProgress === 'function') {
+      onProgress({
+        phase: 'crawling',
+        artist,
+        page: page + 1,
+        found: targets.length,
+        sourceIndex: sourceMeta.sourceIndex ?? 1,
+        totalSources: sourceMeta.totalSources ?? 1
+      });
     }
     if (foundOnPage === 0) break;
   }
@@ -339,30 +412,49 @@ async function discoverTrack({ origin, source, uploadId, user }, http) {
   errors.push(...apiResult.errors);
   let trackInfo = apiResult.trackInfo;
 
-  const legacyResult = await discoverViaLegacyM3u(uploadId, http);
-  errors.push(...legacyResult.errors);
+  let jobs = dedupeByUrl(apiResult.jobs);
+  let stageUsed = jobs.length ? 'api' : null;
 
-  const htmlResult = await discoverViaHtmlTemplates(uploadId, http);
-  errors.push(...htmlResult.errors);
+  if (!jobs.length) {
+    const legacyResult = await discoverViaLegacyM3u(uploadId, http);
+    errors.push(...legacyResult.errors);
+    if (!trackInfo?.artistSlug && legacyResult.trackInfo) {
+      trackInfo = legacyResult.trackInfo;
+    } else if (trackInfo?.title === `Upload ${uploadId}` && legacyResult.trackInfo) {
+      trackInfo = {
+        ...trackInfo,
+        title: legacyResult.trackInfo.title || trackInfo.title,
+        artist: trackInfo.artist || legacyResult.trackInfo.artist,
+        artistSlug: trackInfo.artistSlug || legacyResult.trackInfo.artistSlug,
+        licenseName: trackInfo.licenseName || legacyResult.trackInfo.licenseName,
+        licenseUrl: trackInfo.licenseUrl || legacyResult.trackInfo.licenseUrl,
+        pageUrl: trackInfo.pageUrl || legacyResult.trackInfo.pageUrl
+      };
+    }
+    if (legacyResult.jobs.length) {
+      jobs = dedupeByUrl(legacyResult.jobs);
+      stageUsed = 'legacy-m3u';
+    }
+  }
+
+  if (!jobs.length) {
+    const htmlResult = await discoverViaHtmlTemplates(uploadId, http);
+    errors.push(...htmlResult.errors);
+    if (htmlResult.jobs.length) {
+      jobs = dedupeByUrl(htmlResult.jobs);
+      stageUsed = htmlResult.jobs[0]?.stage || 'html-template';
+    }
+  }
 
   const resolvedUser = trackInfo?.artistSlug || user || null;
-  const trackPageResult = await discoverViaTrackPage(resolvedUser, uploadId, http);
-  errors.push(...trackPageResult.errors);
-
-  const allJobs = [
-    ...apiResult.jobs,
-    ...legacyResult.jobs,
-    ...htmlResult.jobs,
-    ...trackPageResult.jobs
-  ];
-  const jobs = dedupeByUrl(allJobs);
-
-  const usedStages = [];
-  if (apiResult.jobs.length) usedStages.push('api');
-  if (legacyResult.jobs.length) usedStages.push('legacy-m3u');
-  if (htmlResult.jobs.length) usedStages.push('html-template');
-  if (trackPageResult.jobs.length) usedStages.push('track-page');
-  const stageUsed = usedStages.length ? usedStages.join(', ') : null;
+  if (!jobs.length) {
+    const trackPageResult = await discoverViaTrackPage(resolvedUser, uploadId, http);
+    errors.push(...trackPageResult.errors);
+    if (trackPageResult.jobs.length) {
+      jobs = dedupeByUrl(trackPageResult.jobs);
+      stageUsed = 'track-page';
+    }
+  }
 
   const finalTrackInfo = trackInfo || buildTrackInfo(uploadId, null, resolvedUser);
   const finalJobs = jobs.map((job) => applyMetadata(job, finalTrackInfo, resolvedUser, uploadId));
@@ -374,7 +466,7 @@ async function discoverTrack({ origin, source, uploadId, user }, http) {
     stage: finalJobs.length ? stageUsed : null,
     trackInfo: finalTrackInfo,
     jobs: finalJobs,
-    errors
+    errors: finalJobs.length ? [] : errors
   };
 }
 async function searchByQuery(query, http) {
@@ -399,7 +491,7 @@ async function searchByQuery(query, http) {
 }
 
 export async function discoverAllFromSources(sourcesInput = [], query = '', options = {}) {
-  const { strictSSL = true } = options;
+  const { strictSSL = true, onProgress } = options;
   const http = createHttpClient(strictSSL);
   if (query && query.trim()) {
     return await searchByQuery(query, http);
@@ -410,23 +502,53 @@ export async function discoverAllFromSources(sourcesInput = [], query = '', opti
 
   const results = [];
   const processedUploads = new Set();
+  const totalSources = sources.length;
 
-  for (const source of sources) {
+  for (let sourceIdx = 0; sourceIdx < sources.length; sourceIdx++) {
+    const source = sources[sourceIdx];
+    const sourceIndex = sourceIdx + 1;
     const classification = classifySource(source);
     if (classification.kind === 'track') {
       if (processedUploads.has(classification.uploadId)) continue;
       processedUploads.add(classification.uploadId);
+      if (typeof onProgress === 'function') {
+        onProgress({
+          phase: 'track',
+          artist: classification.user,
+          label: `${classification.user}/${classification.uploadId}`,
+          completed: 0,
+          total: 1,
+          sourceIndex,
+          totalSources
+        });
+      }
       results.push(await discoverTrack({
         origin: source,
         source,
         uploadId: classification.uploadId,
         user: classification.user
       }, http));
+      if (typeof onProgress === 'function') {
+        onProgress({
+          phase: 'track',
+          artist: classification.user,
+          label: `${classification.user}/${classification.uploadId}`,
+          completed: 1,
+          total: 1,
+          sourceIndex,
+          totalSources
+        });
+      }
       continue;
     }
 
     if (classification.kind === 'artist') {
-      const expansion = await extractUploadTargetsFromArtistPages(classification.artist, http);
+      const expansion = await extractUploadTargetsFromArtistPages(
+        classification.artist,
+        http,
+        onProgress,
+        { sourceIndex, totalSources }
+      );
       if (!expansion.targets.length) {
         results.push({
           origin: source,
@@ -439,15 +561,50 @@ export async function discoverAllFromSources(sourcesInput = [], query = '', opti
         });
         continue;
       }
+      const pendingTargets = [];
       for (const target of expansion.targets) {
         if (processedUploads.has(target.uploadId)) continue;
         processedUploads.add(target.uploadId);
-        results.push(await discoverTrack({
-          origin: source,
-          source: target.source,
-          uploadId: target.uploadId,
-          user: target.user
-        }, http));
+        pendingTargets.push(target);
+      }
+      const total = pendingTargets.length;
+      for (let i = 0; i < total; i += DISCOVER_CONCURRENCY) {
+        const batch = pendingTargets.slice(i, i + DISCOVER_CONCURRENCY);
+        const batchStart = i + 1;
+        const batchEnd = Math.min(i + batch.length, total);
+        if (typeof onProgress === 'function') {
+          onProgress({
+            phase: 'tracks',
+            artist: classification.artist,
+            currentStart: batchStart,
+            currentEnd: batchEnd,
+            completed: i,
+            total,
+            sourceIndex,
+            totalSources
+          });
+        }
+        const batchResults = await Promise.all(
+          batch.map((target) => discoverTrack({
+            origin: source,
+            source: target.source,
+            uploadId: target.uploadId,
+            user: target.user
+          }, http))
+        );
+        results.push(...batchResults);
+        if (typeof onProgress === 'function') {
+          onProgress({
+            phase: 'tracks',
+            artist: classification.artist,
+            currentStart: batchStart,
+            currentEnd: batchEnd,
+            completed: batchEnd,
+            total,
+            sourceIndex,
+            totalSources
+          });
+        }
       }
       continue;
     }

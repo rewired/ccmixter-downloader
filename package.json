@@ -1,6 +1,6 @@
 {
   "name": "ccmixter-downloader",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "main": "electron/main.js",
@@ -33,10 +33,12 @@
     "productName": "ccMixter Downloader",
     "files": [
       "dist/**/*",
-      "electron/**/*"
+      "electron/**/*",
+      "src/main/services/**/*"
     ],
     "directories": {
-      "buildResources": "assets"
+      "buildResources": "assets",
+      "output": "release"
     },
     "win": {
       "target": "nsis"

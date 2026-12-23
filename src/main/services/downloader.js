@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -30,9 +31,16 @@ class DownloadRootError extends Error {
   }
 }
 
+const WINDOWS_RESERVED_RX = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
 function sanitizeSegment(value, fallback) {
-  const str = String(value ?? '').replace(/[\\/:*?"<>|]/g, '_').trim();
-  return str || fallback;
+  let str = String(value ?? '').replace(/[\\/:*?"<>|]/g, '_').trim();
+  str = str.replace(/[.\s]+$/g, '');
+  if (!str) return fallback;
+  if (WINDOWS_RESERVED_RX.test(str)) {
+    str = `${str}_`;
+  }
+  return str;
 }
 
 function sanitizeFilename(value) {
@@ -91,16 +99,9 @@ async function getFileSize(file) {
 }
 
 async function assertRootAvailable(root) {
-  if (!root) {
-    throw new DownloadRootError('Download folder is not configured');
-  }
-  try {
-    await fsp.access(root, fs.constants.W_OK);
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      throw new DownloadRootError('Download folder does not exist');
-    }
-    throw new DownloadRootError('Download folder is not writable');
+  const result = await validateDownloadRoot(root);
+  if (!result.valid) {
+    throw new DownloadRootError(result.reason || 'Download folder is invalid');
   }
 }
 
@@ -108,45 +109,132 @@ function isDownloadRootError(error) {
   return Boolean(error && (error.code === 'DOWNLOAD_ROOT_INVALID' || error instanceof DownloadRootError));
 }
 
+function parseContentRangeTotal(headerValue) {
+  if (!headerValue) return null;
+  const match = String(headerValue).match(/\/(\d+)$/);
+  return match ? Number.parseInt(match[1], 10) : null;
+}
+
+async function streamAttempt(url, tmpPath, headers, existingBytes, onProgress, strictSSL) {
+  return await new Promise((resolve, reject) => {
+    let writeStream = null;
+    let settled = false;
+    let effectiveExisting = existingBytes;
+    let expectedTotal = null;
+    let statusCode = null;
+    let downloadedBytes = 0;
+
+    const finish = (err, meta) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        if (writeStream && !writeStream.destroyed) {
+          writeStream.destroy();
+        }
+        reject(err);
+      } else {
+        resolve(meta);
+      }
+    };
+
+    const reqStream = got.stream(url, {
+      headers,
+      timeout: { request: 60000 },
+      https: { rejectUnauthorized: strictSSL },
+      throwHttpErrors: true
+    });
+
+    reqStream.on('response', (response) => {
+      statusCode = response.statusCode;
+      const contentLengthHeader = response.headers?.['content-length'];
+      const contentLength = contentLengthHeader ? Number.parseInt(contentLengthHeader, 10) : null;
+
+      if (existingBytes > 0 && statusCode === 200) {
+        // Server ignored Range header; restart cleanly instead of appending.
+        effectiveExisting = 0;
+        expectedTotal = Number.isFinite(contentLength) ? contentLength : null;
+      } else if (statusCode === 206) {
+        const rangeTotal = parseContentRangeTotal(response.headers?.['content-range']);
+        expectedTotal = Number.isFinite(rangeTotal)
+          ? rangeTotal
+          : (Number.isFinite(contentLength) ? effectiveExisting + contentLength : null);
+      } else {
+        expectedTotal = Number.isFinite(contentLength) ? effectiveExisting + contentLength : null;
+      }
+
+      const flags = effectiveExisting > 0 ? 'a' : 'w';
+      writeStream = fs.createWriteStream(tmpPath, { flags });
+      writeStream.on('error', (err) => {
+        reqStream.destroy();
+        finish(err);
+      });
+      writeStream.on('finish', () => {
+        const finalBytes = effectiveExisting + downloadedBytes;
+        if (expectedTotal !== null && finalBytes < expectedTotal) {
+          finish(new Error(`Incomplete download: received ${finalBytes} of ${expectedTotal} bytes`));
+          return;
+        }
+        finish(null, { statusCode, expectedTotal, finalBytes });
+      });
+
+      reqStream.on('data', (chunk) => {
+        downloadedBytes += chunk.length;
+      });
+      reqStream.pipe(writeStream);
+    });
+
+    let lastProgressAt = 0;
+    reqStream.on('downloadProgress', (progress) => {
+      const received = effectiveExisting + progress.transferred;
+      const total = expectedTotal ?? (progress.total ? effectiveExisting + progress.total : undefined);
+      if (typeof onProgress === 'function') {
+        const now = Date.now();
+        const percent = total ? Math.min(100, Math.round((received / total) * 100)) : undefined;
+        if (percent === 100 || now - lastProgressAt >= 150) {
+          lastProgressAt = now;
+          onProgress({ received, total, percent });
+        }
+      }
+    });
+
+    reqStream.on('error', (err) => {
+      finish(err);
+    });
+  });
+}
+
 async function streamWithResume(url, tmpPath, referer, onProgress, strictSSL = true) {
   let attemptUrl = url;
-  let attempt = 0;
+  let httpFallbackUsed = false;
+  let rangeResetUsed = false;
   let existingBytes = await getFileSize(tmpPath);
 
-  while (attempt < 2) {
-    attempt += 1;
+  while (true) {
     const headers = { ...BROWSER_HEADERS };
     if (referer) headers.Referer = referer;
     if (existingBytes > 0) headers.Range = `bytes=${existingBytes}-`;
 
-    const writeStream = fs.createWriteStream(tmpPath, { flags: existingBytes > 0 ? 'a' : 'w' });
     try {
-      await new Promise((resolve, reject) => {
-        const stream = got.stream(attemptUrl, {
-          headers,
-          timeout: { request: 60000 },
-          https: { rejectUnauthorized: strictSSL }
-        });
-        stream.on('downloadProgress', (progress) => {
-          const received = existingBytes + progress.transferred;
-          const total = progress.total ? existingBytes + progress.total : undefined;
-          if (typeof onProgress === 'function') {
-            const percent = total ? Math.min(100, Math.round((received / total) * 100)) : undefined;
-            onProgress({ received, total, percent });
-          }
-        });
-        stream.on('error', (err) => writeStream.destroy(err));
-        writeStream.on('error', reject);
-        writeStream.on('finish', resolve);
-        stream.pipe(writeStream);
-      });
+      await streamAttempt(attemptUrl, tmpPath, headers, existingBytes, onProgress, strictSSL);
       break;
     } catch (error) {
-      if (attempt === 1 && error?.response?.statusCode === 403 && attemptUrl.startsWith('https://')) {
-        attemptUrl = `http://${attemptUrl.slice('https://'.length)}`;
-        existingBytes = await getFileSize(tmpPath);
+      const status = error?.response?.statusCode;
+
+      if (!rangeResetUsed && status === 416 && existingBytes > 0) {
+        rangeResetUsed = true;
+        await fsp.rm(tmpPath, { force: true });
+        existingBytes = 0;
         continue;
       }
+
+      if (!httpFallbackUsed && status === 403 && attemptUrl.startsWith('https://')) {
+        httpFallbackUsed = true;
+        attemptUrl = `http://${attemptUrl.slice('https://'.length)}`;
+        await fsp.rm(tmpPath, { force: true });
+        existingBytes = 0;
+        continue;
+      }
+
       throw error;
     }
   }
@@ -159,7 +247,26 @@ async function streamWithResume(url, tmpPath, referer, onProgress, strictSSL = t
   return { finalUrl: attemptUrl };
 }
 
+async function isValidZipFile(filePath) {
+  let handle;
+  try {
+    handle = await fsp.open(filePath, 'r');
+    const buf = Buffer.alloc(4);
+    const { bytesRead } = await handle.read(buf, 0, 4, 0);
+    if (bytesRead < 4) return false;
+    return buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05) && (buf[3] === 0x04 || buf[3] === 0x06);
+  } catch {
+    return false;
+  } finally {
+    await handle?.close();
+  }
+}
+
 async function unzipTo(zipPath, targetDir) {
+  const validZip = await isValidZipFile(zipPath);
+  if (!validZip) {
+    throw new Error(`Downloaded file is not a valid ZIP archive: ${path.basename(zipPath)}`);
+  }
   await ensureDir(targetDir);
   await pipeline(
     fs.createReadStream(zipPath),
@@ -167,23 +274,42 @@ async function unzipTo(zipPath, targetDir) {
   );
 }
 
+const sidecarLocks = new Map();
+
+async function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.${randomUUID()}.tmp`;
+  await fsp.writeFile(tmpPath, content, 'utf-8');
+  await fsp.rename(tmpPath, filePath);
+}
+
 async function writeSidecars(trackDir, meta) {
-  await ensureDir(trackDir);
-  const attribution = [
-    `Title: ${meta.title || ''}`,
-    `Artist: ${meta.artist || ''}`,
-    `URL: ${meta.pageUrl || ''}`,
-    `License: ${meta.licenseName || ''}`,
-    `License URL: ${meta.licenseUrl || ''}`,
-    'Downloaded via ccMixter Downloader'
-  ].join('\n') + '\n';
+  const prev = sidecarLocks.get(trackDir) || Promise.resolve();
+  const task = prev
+    .catch(() => {})
+    .then(async () => {
+      await ensureDir(trackDir);
+      const attribution = [
+        `Title: ${meta.title || ''}`,
+        `Artist: ${meta.artist || ''}`,
+        `URL: ${meta.pageUrl || ''}`,
+        `License: ${meta.licenseName || ''}`,
+        `License URL: ${meta.licenseUrl || ''}`,
+        'Downloaded via ccMixter Downloader'
+      ].join('\n') + '\n';
 
-  const licenseContent = [meta.licenseName || '', meta.licenseUrl || ''].filter(Boolean).join(' - ') + '\n';
+      const licenseContent = [meta.licenseName || '', meta.licenseUrl || ''].filter(Boolean).join(' - ') + '\n';
 
-  await Promise.all([
-    fsp.writeFile(path.join(trackDir, 'ATTRIBUTION.txt'), attribution, 'utf-8'),
-    fsp.writeFile(path.join(trackDir, 'LICENSE.txt'), licenseContent, 'utf-8')
-  ]);
+      await writeFileAtomic(path.join(trackDir, 'ATTRIBUTION.txt'), attribution);
+      await writeFileAtomic(path.join(trackDir, 'LICENSE.txt'), licenseContent);
+    });
+  sidecarLocks.set(trackDir, task);
+  try {
+    await task;
+  } finally {
+    if (sidecarLocks.get(trackDir) === task) {
+      sidecarLocks.delete(trackDir);
+    }
+  }
 }
 
 async function preparePaths(job, settings) {
@@ -235,7 +361,7 @@ export async function validateDownloadRoot(dir) {
     return { valid: false, reason: error.message };
   }
 
-  const probe = path.join(dir, `.ccmixter-probe-${Date.now()}`);
+  const probe = path.join(dir, `.ccmixter-probe-${randomUUID()}`);
   try {
     await fsp.writeFile(probe, 'probe');
     await fsp.rm(probe, { force: true });
@@ -249,9 +375,15 @@ export async function validateDownloadRoot(dir) {
 export function createDownloadQueue(initialSettings = {}) {
   const emitter = new EventEmitter();
   const pending = [];
+  const inFlightKeys = new Set();
+  const pendingKeys = new Set();
   let active = 0;
   let paused = false;
   let settings = { ...DEFAULT_SETTINGS, ...initialSettings };
+
+  function jobKey(job) {
+    return job?.id || job?.url || '';
+  }
 
   function setSettings(next) {
     if (!next) return;
@@ -267,10 +399,11 @@ export function createDownloadQueue(initialSettings = {}) {
     };
   }
 
-  async function runJob(entry) {
-    const { job, snapshot } = entry;
+  async function runJob(job) {
+    const key = jobKey(job);
+    const currentSettings = { ...settings };
     try {
-      await downloadJob(job, snapshot, (progress) => {
+      await downloadJob(job, currentSettings, (progress) => {
         emitter.emit('job-progress', {
           jobId: job.id,
           uploadId: job.uploadId,
@@ -288,6 +421,11 @@ export function createDownloadQueue(initialSettings = {}) {
     } catch (error) {
       if (isDownloadRootError(error)) {
         paused = true;
+        // Re-queue so resume retries this job once a valid download root is selected.
+        if (key && !pendingKeys.has(key)) {
+          pending.unshift(job);
+          pendingKeys.add(key);
+        }
         emitter.emit('queue-root-invalid', {
           reason: error.message,
           jobId: job.id,
@@ -303,6 +441,7 @@ export function createDownloadQueue(initialSettings = {}) {
         error: error instanceof Error ? error.message : String(error)
       });
     } finally {
+      if (key) inFlightKeys.delete(key);
       active -= 1;
       schedule();
     }
@@ -311,9 +450,14 @@ export function createDownloadQueue(initialSettings = {}) {
   function schedule() {
     if (paused) return;
     while (active < settings.concurrency && pending.length) {
-      const next = pending.shift();
+      const nextJob = pending.shift();
+      const key = jobKey(nextJob);
+      if (key) {
+        pendingKeys.delete(key);
+        inFlightKeys.add(key);
+      }
       active += 1;
-      runJob(next);
+      runJob(nextJob);
     }
     if (!pending.length && active === 0) {
       emitter.emit('queue-idle');
@@ -325,12 +469,18 @@ export function createDownloadQueue(initialSettings = {}) {
       return { enqueued: 0 };
     }
     setSettings(enqueueSettings);
-    const snapshot = { ...settings, ...enqueueSettings };
+    let enqueued = 0;
     for (const job of jobs) {
-      pending.push({ job, snapshot });
+      const key = jobKey(job);
+      if (!key || pendingKeys.has(key) || inFlightKeys.has(key)) {
+        continue;
+      }
+      pending.push(job);
+      pendingKeys.add(key);
+      enqueued += 1;
     }
     schedule();
-    return { enqueued: jobs.length };
+    return { enqueued };
   }
 
   function pause() {
